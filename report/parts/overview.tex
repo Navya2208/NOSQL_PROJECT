@@ -1,0 +1,47 @@
+%=====================================================================
+\section*{Summary}
+\addcontentsline{toc}{section}{Summary}
+
+One tool runs the same ETL and analytics workload on the NASA HTTP logs (July and August 1995, 3,461,613 records) with a choice of four backends: MongoDB, Hadoop MapReduce, Apache Pig and Apache Hive. Every backend does its parsing and querying in its own technology, and loads the results into PostgreSQL. All four pipelines produce results identical to an independent reference implementation and to each other, on a 346-line golden sample and on the full data, for every count, batch and Q1--Q3 row. All four were timed on one benchmark machine. At batch size 500,000 the median runtimes were 82.1~s (MongoDB), 125.4~s (MapReduce), 163.7~s (Pig) and 568.6~s (Hive).
+
+Repository: \url{https://github.com/Navya2208/NOSQL_PROJECT}
+
+%=====================================================================
+\section{Project Phases and Team}
+
+\subsection{Phase 1: Architecture and Prototype}
+
+Phase~1 fixed the design and proved it end to end before the other backends were built.
+
+\begin{itemize}
+\item \textbf{Specification (18 November).} All four members agreed one written specification (\code{SPEC.md}), covering input handling, the parsing regexes, field rules, batching, the pipeline interface, query definitions, tie-breaks, the PostgreSQL schema and the equivalence checks. It was checked against the full data with a plain-Python reference pipeline that day.
+\item \textbf{Shared tool.} The controller, batching, runtime clock, loader, report, \code{compare} and \code{verify} were built and tested (Section~\ref{sec:shared}).
+\item \textbf{MongoDB prototype (18 November).} The first real pipeline. Its full-data run was identical to the reference on every check (Section~\ref{sec:mongodb}), and it was the guaranteed demo pipeline for the Phase~1 review on 20 November.
+\item \textbf{MapReduce prototype (19 November).} A Hadoop Streaming version, also identical to the reference on the full data.
+\end{itemize}
+
+\subsection{Phase 2: All Pipelines, Benchmark and Report}
+
+\begin{itemize}
+\item \textbf{Rule 7 (23 November).} Parsing must be written in the engine's own language so the engine can parallelise it, never in Python files. MapReduce was therefore rewritten as Java jobs. Java engines also put \code{(?d)} in front of every regex and decode input as Latin-1.
+\item \textbf{Pig (23 November) and Hive (25--26 November)} were built and checked against the reference.
+\item \textbf{Cross-review (26 November).} During the merge, every pipeline was tested on synthetic edge-case lines. This found two specification gaps in MapReduce and the same patterns in Hive: Hadoop's default line reader also splits on \code{\textbackslash r}, and one trimming regex lacked \code{(?d)}. Both owners applied the fixes, and MapReduce was re-tested against the reference.
+\item \textbf{Merge and benchmark (26--28 November).} All four pipelines were merged into one Git repository, installed on one benchmark machine, re-verified on the full data and timed at two batch sizes (Section~\ref{sec:comparison}).
+\end{itemize}
+
+\subsection{Contributions}
+
+\begin{table}[!htbp]
+\centering
+\caption{Who built what}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Member & Work \\
+\midrule
+Aprajita Agarwal & Specification; shared tool (controller, menu, batching, pipeline interface, loader, report, compare, verify); PostgreSQL schema; reference pipeline and tests; Pig pipeline. Sections~\ref{sec:shared} and~\ref{sec:pig}. \\
+Navya Sharma & MongoDB pipeline (Phase~1 prototype); benchmark machine: merging, cross-review edge-case testing, GitHub repository, installing all four engines, final equivalence checks and timings, benchmark script. Sections~\ref{sec:mongodb} and~\ref{sec:comparison}. \\
+Muppana Jatin & MapReduce pipeline: Phase~1 query jobs and equivalence checks; Phase~2 rewrite of parsing and Q1--Q3 as Java MapReduce jobs; golden-sample generator. Section~\ref{sec:mapreduce}. \\
+Saravanan S B & Phase~1 Hadoop setup and MapReduce parse job; Hive pipeline with the Latin-1 SerDe, HiveQL parsing and queries. Section~\ref{sec:hive}. \\
+\bottomrule
+\end{tabularx}
+\end{table}

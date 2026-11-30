@@ -1,0 +1,144 @@
+%=====================================================================
+\section{Hive Pipeline}\label{sec:hive}
+
+Owner: Saravanan S B.
+
+\subsection{Design and Workflow}
+
+The Hive backend implements the shared pipeline interface used by the project controller. The controller creates unchanged input batches and invokes the pipeline lifecycle operations. The Hive adapter coordinates HiveQL execution, manages run-specific HDFS data, and transfers query results into the common result-loading and comparison workflow. Analytical transformations are performed in Hive rather than being reimplemented in the Python adapter.
+
+HDFS stores the input and intermediate data. Hive tables provide the SQL layer over raw log lines and parsed records. The implementation uses HiveServer2 for query submission and Beeline for JDBC connectivity. Hive is configured to use the MapReduce execution engine.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\small,minimum height=8mm,inner sep=4pt},
+  arr/.style={-{Stealth[length=2mm]}},
+  node distance=5mm and 6mm]
+\node[box] (b) {Batch file $k$};
+\node[box,right=of b] (h) {HDFS\\{\footnotesize raw/batch\_id=$k$}};
+\node[box,right=of h] (raw) {Raw table\\{\footnotesize \code{Latin1LineSerDe}, LF only}};
+\node[box,right=of raw] (p) {\code{parse.hql}\\{\footnotesize \code{RLIKE}, \code{regexp\_extract}}};
+\node[box,below=8mm of p] (t) {Parsed table (ORC)\\{\footnotesize partition batch\_id=$k$}};
+\node[box,left=of t] (q) {\code{queries.hql}\\{\footnotesize Q1--Q3}};
+\node[box,left=of q] (ld) {Loader};
+\draw[arr] (b) -- (h); \draw[arr] (h) -- (raw); \draw[arr] (raw) -- (p);
+\draw[arr] (p) -- (t); \draw[arr] (t) -- (q); \draw[arr] (q) -- (ld);
+\end{tikzpicture}
+\caption{Hive pipeline: each batch is loaded into HDFS, parsed in HiveQL into a partitioned table, then queried.}
+\end{figure}
+
+The processing stages are:
+\begin{enumerate}
+\item the controller creates unchanged batches;
+\item each batch is placed in its HDFS work location;
+\item a raw-text table reads the batch using LF as the record delimiter;
+\item HiveQL validates and parses the records;
+\item parsed data is retained in the run workspace and used by Q1--Q3;
+\item query outputs are passed to the shared loader and comparison functions.
+\end{enumerate}
+
+Per-batch query outputs are produced for the corresponding parsed batch. Whole-run queries operate over parsed data for the complete run; they are not inferred by adding per-batch query answers.
+
+\subsection{Hive Parsing and Record Handling}
+
+The parser produces the nine fields required by the specification: host, timestamp, log\_date, log\_hour, http\_method, resource\_path, protocol\_version, status\_code and bytes\_transferred. The date uses \code{YYYY-MM-DD} and the hour is an integer from 0 through 23.
+
+A custom \code{Latin1LineSerDe} handles the source's ISO-8859-1 (Latin-1) encoding. The Java source and compiled JAR are included under \code{pipelines/hive}, and the JAR is made available to HiveServer2 through its auxiliary JAR configuration.
+
+Valid records are parsed into structured fields. A hyphen for bytes transferred becomes zero; absent method, path or protocol values become empty strings. Lines that fail the full validation pattern are excluded from parsed output and counted as malformed.
+
+The parser uses \code{(?d)} in the relevant regular expressions, removes a trailing carriage return, and configures the raw text input delimiter as line feed (\code{\textbackslash n}). These settings prevent carriage returns from becoming independent record boundaries and support the tested line-oriented parsing behaviour.
+
+\subsection{HiveQL Query Execution}
+
+The analytical workloads are implemented in \code{pipelines/hive/sql/queries.hql}. Hive executes Q1--Q3 against parsed records and writes both whole-run and per-batch results using the project's shared output conventions.
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=SQL,caption={Q2 and Q3 in \code{queries.hql}}]
+SELECT resource_path, COUNT(*) AS request_count, SUM(bytes_transferred) AS total_bytes,
+       COUNT(DISTINCT host) AS distinct_host_count
+FROM ${hivevar:parsed_table} ${hivevar:batch_filter}
+GROUP BY resource_path ORDER BY request_count DESC, resource_path ASC LIMIT 20;
+
+SELECT CAST(log_date AS STRING), log_hour,
+       SUM(CASE WHEN status_code BETWEEN 400 AND 599 THEN 1 ELSE 0 END) AS error_request_count,
+       COUNT(*) AS total_request_count,
+       CAST(SUM(CASE WHEN status_code BETWEEN 400 AND 599 THEN 1 ELSE 0 END) AS DOUBLE) / COUNT(*) AS error_rate,
+       COUNT(DISTINCT CASE WHEN status_code BETWEEN 400 AND 599 THEN host ELSE NULL END) AS distinct_error_hosts
+FROM ${hivevar:parsed_table} ${hivevar:batch_filter}
+GROUP BY log_date, log_hour ORDER BY log_date, log_hour;
+\end{lstlisting}
+\end{minipage}
+
+Q1, Q2 and Q3 are executed as HiveQL workloads rather than being recalculated as Python aggregations. The Python adapter prepares the Hive environment, submits the SQL scripts, collects the HDFS outputs and makes them available to the shared result loader. The exact query semantics remain those defined by the project specification and query script.
+
+\subsection{Results and Validation}
+
+The Hive implementation was compared with the reference pipeline on the golden sample and the full dataset. The comparison command reported IDENTICAL for all eleven checks in both runs.
+
+\begin{table}[!htbp]
+\centering
+\caption{Reference versus Hive, golden sample and full dataset}
+\begin{tabular}{lrrl}
+\toprule
+Check & Golden sample & Full data & Result \\
+\midrule
+Total records & 346 & 3,461,613 & Identical \\
+Parsed records & 345 & 3,461,612 & Identical \\
+Malformed records & 1 & 1 & Identical \\
+Batch count & 7 & 8 & Identical \\
+Batch slices + hashes & 7 & 8 & Identical \\
+Q1 rows (whole run / per batch) & 101 / 111 & 295 / 321 & Identical \\
+Q2 rows (whole run / per batch) & 20 / 140 & 20 / 160 & Identical \\
+Q3 rows (whole run / per batch) & 163 / 167 & 1,369 / 1,375 & Identical \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The comparisons used these runs (batch size 50 for the sample, 500,000 for the full data):
+\begin{itemize}
+\item golden sample: reference \code{20261126-103523-reference}, Hive \code{20261126-135336-hive};
+\item full data: reference \code{20261126-144501-reference}, Hive \code{20261126-152137-hive}.
+\end{itemize}
+ Across both comparisons, reference and Hive values matched for record counts, malformed-record counts, batch count, batch slices and hashes, and whole-run and per-batch Q1--Q3 rows. The automated project test suite passed all 33 tests.
+
+\shot[0.95\linewidth]{hive_golden_sample_comparison.png}{Terminal output for the golden-sample reference-versus-Hive comparison.}
+\shot[0.95\linewidth]{hive_full_dataset_comparison.png}{Terminal output for the full-dataset reference-versus-Hive comparison.}
+
+\subsection{Implementation Difficulty}
+
+The implementation difficulty is moderate to high. HiveQL provides a declarative SQL interface that makes analytical queries readable. However, end-to-end integration requires Java, Hadoop, HDFS, HiveServer2, the Hive metastore, Beeline connectivity and the custom Latin-1 SerDe to work together.
+
+Additional care is required for source encoding, record delimiters, regular-expression behaviour, HDFS paths and Hive output handling. Debugging these configuration and integration issues can be more demanding than writing the HiveQL queries themselves. Once configured, the SQL-based query logic is comparatively straightforward to maintain.
+
+\subsection{Suitability}
+
+Hive is suitable for large-scale, batch-oriented analytical workloads where data is stored in HDFS and queries operate over structured records. Its SQL-like language makes transformations and aggregations accessible, while integration with Hadoop provides a distributed execution framework. This makes it appropriate for large log collections and repeatable batch analytics.
+
+Hive is less suitable for low-latency interactive queries, small workloads that do not justify a Hadoop-based environment, or applications requiring immediate record-by-record processing. HDFS, HiveServer2 and metastore services introduce setup and operational overhead. Hive is therefore a good fit when batch analytics and SQL expressiveness matter more than minimal start-up latency.
+
+\subsection{Implementation Notes and Limitations}
+
+The tested development environment used WSL Ubuntu, Java 21, Hadoop 3.4.3, Hive 4.2.1 and Python 3.14.4, with Hive on the MapReduce execution engine. The custom \code{Latin1LineSerDe} JAR must be available to HiveServer2. The explicit line-feed record delimiter and \code{(?d)} regular-expression flags are important for the parser's line and carriage-return handling.
+
+The comparison results establish correctness and output equivalence for the tested runs. They do not establish multi-node cluster scalability, nor do they by themselves demonstrate runtime or resource-efficiency superiority over other pipeline technologies.
+
+\subsection{Reproducibility}
+
+HDFS and HiveServer2 must be running before submitting the pipeline. The full HiveServer2 settings are in \code{pipelines/hive/SETUP.md}; the benchmark machine's settings, which on macOS also need impersonation (\code{doAs}) switched off and a 4~GB heap, are in \code{benchmark/SETUP\_MAC.md}.
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=bash,caption={Hive run and checks}]
+export HADOOP_HOME="$HOME/hadoop"
+export HIVE_HOME="$HOME/apache-hive-4.2.1-bin"
+export HDFS_BIN="$HADOOP_HOME/bin/hdfs"
+export ETL_HIVE_URL="jdbc:hive2://127.0.0.1:10000/nasa_logs"
+start-dfs.sh
+# start HiveServer2 with the settings in pipelines/hive/SETUP.md
+beeline -u "$ETL_HIVE_URL" -e "SELECT 1"
+.venv/bin/etl run --pipeline hive --batch-size 500000
+.venv/bin/etl verify --run HIVE_RUN_ID
+.venv/bin/etl compare --runs REFERENCE_RUN_ID HIVE_RUN_ID
+\end{lstlisting}
+\end{minipage}

@@ -4,6 +4,8 @@ One tool that runs the same ETL and analytics workload on the NASA HTTP web serv
 
 DAS 839 NoSQL Systems, end-semester project. The rules every pipeline follows are in [SPEC.md](SPEC.md).
 
+**Assessors:** to run the project on your own machine, follow [RUN_GUIDE.md](RUN_GUIDE.md). The final report is in [report/report.pdf](report/report.pdf).
+
 ## Status
 
 | Part | Owner | Status |

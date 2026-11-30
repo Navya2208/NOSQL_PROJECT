@@ -1,0 +1,213 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm,headheight=14pt]{geometry}
+\usepackage{booktabs,tabularx,array,listings,xcolor,fancyhdr,caption,amsmath,enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
+\captionsetup{font=small,labelfont=bf}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Multi-Pipeline ETL for Web Server Log Analytics}
+\fancyhead[R]{\small DAS 839 NoSQL Systems}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  frame=single,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  captionpos=t,
+  aboveskip=8pt,
+  belowskip=6pt,
+}
+\renewcommand{\lstlistingname}{Listing}
+
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries NoSQL Systems End-Semester Project}\\[4pt]
+Muppana Jatin (BT2024127)\\[10pt]
+{\bfseries MapReduce Pipeline for Web Server Log Analytics}
+\end{center}
+
+\section{Design and Workflow}
+
+The MapReduce backend implements the shared pipeline interface used by the
+project controller. The controller creates unchanged input batches and calls
+\code{setup}, \code{process\_batch}, \code{run\_queries} and \code{cleanup}.
+The Python adapter compiles and launches Java Hadoop jobs, transfers batch
+files, reads Hadoop counters and query output, and converts output columns to
+the shared result tuples. It does not parse the NASA records or calculate
+query aggregates in Python.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\small,minimum height=9mm,inner sep=5pt},
+  arr/.style={-{Stealth[length=2mm]}},
+  node distance=5mm and 6mm]
+\node[box] (batch) {Unchanged batch\\{\footnotesize local file}};
+\node[box,right=of batch] (reader) {Hadoop TextInputFormat\\{\footnotesize LF-delimited records}};
+\node[box,right=of reader] (parse) {Java parse mapper\\{\footnotesize Latin-1 decode, parse, counters}};
+\node[box,right=of parse] (stored) {Parsed records\\{\footnotesize parsed/batch\_$k$}};
+\node[box,below=of stored] (queries) {Java Q1--Q3 jobs\\{\footnotesize batch scope or whole-run scope}};
+\node[box,left=of queries] (adapter) {Python adapter\\{\footnotesize launches jobs, reads output}};
+\node[box,left=of adapter] (db) {Shared loader\\{\footnotesize PostgreSQL transaction}};
+\draw[arr] (batch) -- (reader);
+\draw[arr] (reader) -- (parse);
+\draw[arr] (parse) -- (stored);
+\draw[arr] (stored) -- (queries);
+\draw[arr] (queries) -- (adapter);
+\draw[arr] (adapter) -- (db);
+\end{tikzpicture}
+\caption{MapReduce data flow. Parsing and query aggregation execute in Java Hadoop jobs.}
+\end{figure}
+
+Each batch is parsed independently by a map-only job. Parsed records are kept
+under the run's Hadoop work directory until cleanup. Per-batch queries read
+only that batch's parsed records. The whole-run queries read all parsed batch
+directories directly; their results are not calculated by combining the
+per-batch answers.
+
+\section{Java Parsing and Record Handling}
+
+The parse mapper receives Hadoop \code{Text} values and decodes exactly the
+valid bytes as ISO-8859-1:
+
+\begin{lstlisting}[language=Java,caption={Latin-1 decoding in the parse mapper}]
+String line = new String(text.getBytes(), 0, text.getLength(),
+                         StandardCharsets.ISO_8859_1);
+\end{lstlisting}
+
+The job configures \code{TextInputFormat} to split records on line feed
+(\code{\textbackslash n}) only. This prevents a carriage return inside a record
+from being treated as a second record. The mapper removes one trailing
+carriage return when present, then requires a full match against the
+specification's line pattern. Both Java parsing patterns begin with
+\code{(?d)}, so Java treats only line feed as a line terminator. The request
+trim pattern also uses \code{(?d)} to handle U+0085 consistently.
+
+The mapper increments Hadoop counters for records received, records parsed and
+malformed records. It writes parsed records only; malformed lines contribute
+to the counters but never enter Q1--Q3. Bytes represented by \code{-} become
+zero, and absent method, path or protocol values become empty strings.
+
+Parsed records travel between Hadoop jobs as tab-separated text. The Java
+mapper escapes backslashes, tabs, line breaks and non-ASCII/control characters
+before writing the intermediate record. This preserves paths containing tabs
+and control bytes such as \code{\textbackslash x01}. The Q2 result path is
+unescaped when read back, restoring its original value.
+
+\section{Query Jobs}
+
+\begin{table}[h]
+\centering
+\caption{Java MapReduce jobs implementing Q1--Q3}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Query & Map and reduce work \\
+\midrule
+Q1 & The mapper groups by \code{(log\_date, status\_code)} and emits a count and byte total. A combiner sums intermediate values; the reducer emits the final count and total bytes for each group. \\
+Q2 & The first job groups by resource path, sums request counts and bytes, and counts distinct hosts. A second job sorts by request count descending and resource path ascending by character code, then emits the top 20. Empty paths remain a valid group. \\
+Q3 & The mapper groups by \code{(log\_date, log\_hour)} and marks status codes from 400 through 599 as errors. The reducer calculates error and total counts, distinct error hosts, and the unrounded double error rate. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All counts and byte totals use Java \code{long}. Q3 computes
+\code{(double) errors / total}, retaining the unrounded rate required by the
+specification. Q2 uses a second single-reducer ranking job so the final top 20
+is selected across all resources in the current query scope.
+
+\section{Results and Validation}
+
+The full-data run \code{20261125-032736-mapreduce} at batch size 500{,}000
+completed in 113.786 seconds. Its record totals match the specification:
+3{,}461{,}613 records, 3{,}461{,}612 parsed records, one malformed record and
+eight batches.
+
+\begin{table}[h]
+\centering
+\caption{Full-data comparison with the reference pipeline}
+\begin{tabular}{lrrl}
+\toprule
+Check & Whole run & Per batch & Comparison \\
+\midrule
+Q1 rows & 295 & 321 & Identical \\
+Q2 rows & 20 & 160 & Identical \\
+Q3 rows & 1{,}369 & 1{,}375 & Identical \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The full comparison with reference run \code{20261119-153356-reference} also
+found identical record totals, parsed and malformed counts, batch counts,
+batch line ranges and hashes, and all Q1--Q3 rows in both scopes. The whole-run
+Q2 leader is
+\code{/images/NASA-logosmall.gif}: 208{,}723 requests, 131{,}725{,}740 bytes
+and 81{,}510 distinct hosts. The separate \code{etl verify} check confirmed
+that every batch is an unchanged slice of its source file.
+
+This full-data comparison was recorded before the final CR-delimiter and
+U+0085-trimming corrections. Those corrections target edge cases absent from
+the official input; the post-correction sample and targeted regression checks
+below passed against the reference.
+
+The 346-record golden sample also matched the reference for counters and all
+three queries. Additional regression input containing a carriage return inside
+a record and a request with trailing space followed by byte \code{0x85}
+matched the reference as well.
+
+\section{Implementation Notes and Limitations}
+
+\begin{itemize}
+\item The explicit LF record delimiter and the \code{(?d)} flags preserve the
+  specification's line splitting and Java regex behavior for CR and U+0085.
+\item The golden-sample generator,
+  \code{pipelines/mapreduce/make\_golden\_sample.py}, only selects and copies
+  unchanged source lines for a test fixture. It is not used by the MapReduce
+  pipeline at runtime; production parsing remains in Java.
+\item The measured run used Hadoop standalone (local) mode on one machine. It
+  validates the Hadoop jobs and their output but is not a multi-node cluster
+  performance benchmark.
+\item Q2 computes exact distinct hosts in the reducer and ranks all aggregated
+  paths in a second job. These choices favor exact specification results over
+  approximate counting.
+\end{itemize}
+
+\section{Reproducibility}
+
+Run commands from the repository root. Create and install the project
+environment, start PostgreSQL, initialize the tables, and download the NASA
+files as described in the MapReduce README. Set \code{HADOOP\_HOME} to the
+installed Hadoop directory, then source the project settings script:
+
+\begin{lstlisting}[language=bash,caption={Full run and checks}]
+export HADOOP_HOME="$HOME/hadoop"
+source scripts/mapreduce_env.sh
+.venv/bin/etl run --pipeline mapreduce --batch-size 500000
+.venv/bin/etl verify --run RUN_ID
+.venv/bin/etl compare --runs REFERENCE_RUN_ID RUN_ID
+\end{lstlisting}
+
+Replace \code{RUN\_ID} and \code{REFERENCE\_RUN\_ID} with IDs printed by
+\code{.venv/bin/etl runs}. If Hadoop is installed somewhere other than
+\code{\$HOME/hadoop}, set \code{HADOOP\_HOME} to its actual installation
+directory.
+
+\end{document}

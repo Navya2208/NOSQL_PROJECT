@@ -1,0 +1,157 @@
+%=====================================================================
+\section{Benchmark and Comparison of the Four Pipelines}\label{sec:comparison}
+
+Owner: Navya Sharma (benchmark machine).
+
+All four pipelines are identical in output: every pipeline matched the reference and MongoDB on the full data, for every count, batch hash and Q1--Q3 row in both scopes. They differ in runtime, by a factor of about 7 at batch size 500,000, and in how much smaller batches slow them down.
+
+\subsection{Method}
+
+Each member developed and first validated their pipeline on their own machine, so the runtimes in Sections~\ref{sec:mongodb}--\ref{sec:hive} are not comparable with each other. For a fair comparison, all four pipelines were merged into one repository, installed on one benchmark machine and run there with the same input files, batch size and commands.
+
+\begin{table}[!htbp]
+\centering
+\caption{Benchmark machine}
+\begin{tabular}{ll}
+\toprule
+Item & Value \\
+\midrule
+Machine & MacBook, Apple M3, 8~GB RAM (arm64) \\
+Operating system & macOS (Darwin 25.3) \\
+Python & 3.12.7 (controller, loader, report) \\
+PostgreSQL & 16.16, private cluster on \code{localhost:5433} \\
+MongoDB & 8.0.38, one \code{mongod} \\
+Java & OpenJDK 17.0.21 \\
+Hadoop & 3.5.0; standalone mode for MapReduce, single-node HDFS for Hive \\
+Pig & 0.18.0, local mode \\
+Hive & 4.2.1, HiveServer2 on the MapReduce engine, 4~GB heap \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The script \code{benchmark/run\_benchmark.py} drives the real controller. For each batch size it runs the reference pipeline once, then each chosen pipeline the requested number of times. It checks every run with \code{etl compare} against the reference and against a MongoDB run made in the same session, checks it with \code{etl verify}, and writes every run to a CSV file. Runtime is the controller's clock: from opening the first input file to the PostgreSQL commit (Section~\ref{sec:shared}). The raw results are in \code{evidence/benchmark/}, and the setup is in \code{benchmark/SETUP\_MAC.md}.
+
+\subsection{Correctness}
+
+\begin{table}[!htbp]
+\centering
+\small
+\caption{Correctness on the benchmark machine. ``Identical'' means \code{etl compare} found every one of its eleven checks equal.}
+\begin{tabularx}{\textwidth}{lccccL}
+\toprule
+Pipeline & vs reference & vs MongoDB & \code{etl verify} & Golden sample & Edge cases (synthetic) \\
+\midrule
+MongoDB & identical & -- & all batches & identical & identical (pipeline test, 3 batch sizes) \\
+MapReduce & identical & identical & all batches & identical & identical after the \code{\textbackslash r} and \code{(?d)} fixes \\
+Pig & identical & identical & all batches & identical & identical (pipeline test, 2 batch sizes) \\
+Hive & identical & identical & all batches & identical & not run (needs a Hive test) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All 20 timed pipeline runs below were identical to the reference. Every MapReduce, Pig and Hive run made in the same session as a MongoDB run was also identical to it; only the two extra Hive runs, made in a session without MongoDB, were checked against the reference alone. The edge-case lines matter only for inputs the NASA files do not contain (\code{\textbackslash r} inside a line, a request ending in a space and byte \code{0x85}), but they are the reason two specification gaps were found and fixed during the merge.
+
+\subsection{Runtime}
+
+\begin{table}[!htbp]
+\centering
+\caption{Runtime on the full data at batch size 500,000 (8 batches)}
+\begin{tabular}{lrrrr}
+\toprule
+Pipeline & Median (s) & Min--max (s) & Runs & vs MongoDB \\
+\midrule
+Reference (Python, test only) & 15.0 & -- & 1 & -- \\
+MongoDB & 82.1 & 67.1--116.5 & 7 & 1.0$\times$ \\
+MapReduce & 125.4 & 122.2--125.9 & 3 & 1.5$\times$ \\
+Pig & 163.7 & 148.7--174.2 & 3 & 2.0$\times$ \\
+Hive & 568.6 & 383.2--593.0 & 3 & 6.9$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar=3pt, bar width=13pt, width=0.92\linewidth, height=6.2cm,
+  ylabel={Runtime (s)}, ymin=0,
+  symbolic x coords={MongoDB,MapReduce,Pig,Hive}, xtick=data,
+  legend style={at={(0.5,-0.16)},anchor=north,font=\small,legend columns=2,draw=none},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  every axis plot/.append style={fill opacity=0.85},
+  enlarge x limits=0.18]
+\addplot[fill=teal!55,draw=teal!80!black] coordinates {(MongoDB,82.1) (MapReduce,125.4) (Pig,163.7) (Hive,568.6)};
+\addplot[fill=orange!60,draw=orange!80!black] coordinates {(MongoDB,74.2) (MapReduce,421.9) (Pig,347.5) (Hive,1319.4)};
+\legend{Batch size 500{,}000 (median of runs)\quad, Batch size 100{,}000 (one run)}
+\end{axis}
+\end{tikzpicture}
+\caption{Full-data runtime on the benchmark machine. Every run was identical to the reference.}
+\end{figure}
+
+The plain-Python reference is fastest because it loops over the file in memory and runs no engine. Its time is a floor, not a competitor. Among the engines:
+
+\begin{itemize}
+\item \textbf{MongoDB} is fastest. It is one long-running server: each batch is one bulk insert, one parse aggregation and three query aggregations, with no process or job to start. Most of its time is storing 3.4 million documents and running the regex on each of them.
+\item \textbf{MapReduce} starts a fresh Hadoop job for every step: 8 parse jobs plus 4 query jobs (Q1, two for Q2, Q3) for each batch and for the whole run, 44 jobs in total. Each job's start-up and its writing of intermediate text files to disk cost more than the parsing itself. Its runs vary least (122--126~s), because the work is the same fixed sequence of jobs every time.
+\item \textbf{Pig} adds a Pig compiler on top of the same Hadoop jobs: 17 Pig scripts, each starting a Java process (about 6~s) and its own MapReduce jobs.
+\item \textbf{Hive} is slowest. Every batch is copied into HDFS and registered as a partition, every parse and query statement is compiled by HiveServer2 into MapReduce jobs, and parsed data is written as ORC files to HDFS. Its first run (383~s) was faster than the next two (569 and 593~s); the reason was not investigated, so its median of three is used.
+\end{itemize}
+
+MongoDB's spread (67--117~s) comes from three sessions over two days with other programs running. All numbers come from local mode on one laptop. On a multi-node cluster, the Hadoop engines would gain parallel map tasks and lose less to fixed start-up costs as data grows, so this ranking describes this dataset on one machine, not the engines in general.
+
+\subsection{Batching Behaviour}
+
+\begin{table}[!htbp]
+\centering
+\caption{Effect of batch size on runtime (full data)}
+\begin{tabular}{lrrr}
+\toprule
+Pipeline & $N = 500{,}000$ (8 batches), median s & $N = 100{,}000$ (35 batches), s & Slowdown \\
+\midrule
+MongoDB & 82.1 & 74.2 & none \\
+MapReduce & 125.4 & 421.9 & 3.4$\times$ \\
+Pig & 163.7 & 347.5 & 2.1$\times$ \\
+Hive & 568.6 & 1,319.4 & 2.3$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Smaller batches barely change MongoDB but slow the three Hadoop-based engines 2--3.4$\times$. With 35 batches instead of 8, every per-batch step (parse job, three query steps, HDFS copy for Hive) runs about four times as often, and each pays the same fixed start-up cost. MongoDB's cost is per record, not per batch, so the number of batches hardly matters. The whole-run queries run once either way. Both batch sizes produced identical results, as the two-scope design requires (Section~\ref{sec:batching}).
+
+\subsection{Implementation Difficulty and Suitability}
+
+\begin{table}[!htbp]
+\centering
+\small
+\caption{Implementation difficulty and suitability for semi-structured log analytics}
+\begin{tabularx}{\textwidth}{lLL}
+\toprule
+Pipeline & Implementation difficulty & Suitability \\
+\midrule
+MongoDB & \textbf{Low to moderate.} One server, one language (aggregation stages). The hard parts were keeping parsing out of Python while loading lines, matching PCRE to the reference on odd bytes, and counting distinct hosts without large arrays. & Good for data that fits one machine and for interactive, repeated queries over flexible records. Running a regex on every document is CPU-bound, and scaling out needs sharding. \\
+MapReduce & \textbf{Moderate to high.} Every query is hand-written Java, five jobs in all, including a second single-reducer job for a global top~20, and custom escaping so tabs and control bytes survive tab-separated intermediate files. Hadoop's default line reader also splits on \code{\textbackslash r}. & Built for very large batch scans on a cluster, with full control over every step. Verbose, and fixed job start-up dominates small batches. \\
+Pig & \textbf{Moderate.} Pig Latin is short and nested \code{DISTINCT} fits per-group counts. It needed a Latin-1 loader written in Java and fixes for jars missing from Pig 0.18.0's classpath. & Batch ETL on Hadoop with much less code than raw MapReduce; start-up per script makes it slow for small inputs. \\
+Hive & \textbf{Moderate to high} (Section~\ref{sec:hive}). The SQL is the easiest to read, but HDFS, HiveServer2, the metastore and a Latin-1 SerDe must all work together. On macOS it also needed a free HDFS port, \code{doAs} switched off and a 4~GB heap. & SQL analytics over large data already in HDFS; poor for low-latency or small workloads, because every statement becomes MapReduce jobs. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+For this workload (a few million semi-structured lines on one machine, three fixed queries), MongoDB was the fastest and simplest. Pig and Hive gave the most compact query code, and MapReduce the most control. The Hadoop-based engines pay a fixed cost per job that only pays off with much larger data or a cluster.
+
+\subsection{Limitations}
+
+\begin{itemize}
+\item One laptop, local or single-node mode for every engine; no cluster.
+\item At batch size 500,000, MongoDB has seven runs and the others three each; at 100,000, each pipeline ran once. Small differences are within run-to-run variation.
+\item Runs were made over two days with ordinary background programs open, which explains part of MongoDB's spread.
+\item Hive's \code{\textbackslash r} edge cases were not tested with synthetic lines; the NASA files contain none.
+\end{itemize}
+
+\shot{benchmark_terminal.png}{Benchmark output on the benchmark machine: runtimes and \code{etl compare} results for every run.}
+
+\shot{postgres_results.png}{Results stored in PostgreSQL, each row carrying the pipeline name, run ID, batch ID and execution time.}
+
+%=====================================================================
+\section{Conclusion}
+
+The project delivers one tool in which the user selects MongoDB, MapReduce, Pig or Hive, and the same ETL and three queries run in that engine with results loaded into PostgreSQL and reported with their runtime and batch statistics. A shared specification, an independent reference pipeline and exact run-to-run comparison made the four implementations provably equivalent: on the full 3,461,613-record dataset, all four produce identical counts, batches and Q1--Q3 rows. Cross-checking them against each other also found and fixed two specification gaps that no single pipeline's own tests had shown. On one machine, MongoDB was fastest (82~s) and Hive slowest (569~s), and smaller batches slowed the Hadoop-based engines by 2--3.4$\times$ while leaving MongoDB unchanged.

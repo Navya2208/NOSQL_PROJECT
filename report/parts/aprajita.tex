@@ -1,0 +1,413 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm,headheight=14pt]{geometry}
+\usepackage{booktabs,tabularx,array,listings,xcolor,fancyhdr,caption,amsmath,enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
+\captionsetup{font=small,labelfont=bf}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Multi-Pipeline ETL for Web Server Log Analytics}
+\fancyhead[R]{\small DAS 839 NoSQL Systems}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  frame=single,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  captionpos=t,
+  aboveskip=8pt,
+  belowskip=6pt,
+}
+\renewcommand{\lstlistingname}{Listing}
+
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries NoSQL Systems End-Semester Project}\\[4pt]
+Aprajita Agarwal (BT2024258), Navya Sharma (BT2024237),\\
+Muppana Jatin (BT2024127), Saravanan S B (BT2024254)\\[10pt]
+{\bfseries Multi-Pipeline ETL and Reporting Framework for Web Server Log Analytics}
+\end{center}
+
+%=====================================================================
+\section{Environment and Shared Tool}
+
+\subsection{Environment and Setup}
+
+The measurements below were taken on this machine:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Item & Value \\
+\midrule
+Machine & MacBook Pro, Apple M4 (10 cores), 16 GB RAM \\
+Operating system & macOS 26.6.2 \\
+Python & 3.13.12, for the controller, loader and report \\
+PostgreSQL & 18.6, a private cluster on \code{localhost:5433} \\
+Java & 1.8.0\_503 \\
+Hadoop & 3.4.3, standalone (local) mode \\
+Apache Pig & 0.18.0, Hadoop 3 build, local mode \\
+MongoDB & 8.0.38 (used by the MongoDB pipeline) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Everything runs as local installs; Docker is not used. The input is the two official NASA traces, \code{NASA\_access\_log\_Jul95} and \code{NASA\_access\_log\_Aug95}, decompressed and otherwise unchanged. Setup scripts in \code{scripts/} start PostgreSQL (\code{dev\_postgres.sh}), start MongoDB (\code{dev\_mongodb.sh}), install Pig after checking Apache's published checksum (\code{dev\_pig.sh}), set the Hadoop variables (\code{mapreduce\_env.sh}), and download the data (\code{download\_data.sh}).
+
+%=====================================================================
+\subsection{Architecture}
+
+The project is one tool, not four separate scripts. A Python controller lets the user choose exactly one pipeline and a batch size, either from a menu (\code{etl}) or directly (\code{etl run -{}-pipeline pig -{}-batch-size 500000}). Every pipeline implements the same four-method interface, so the controller, loader, report and checks never change when the backend changes.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\small,minimum height=8mm,inner sep=4pt},
+  eng/.style={box,minimum width=24mm},
+  arr/.style={-{Stealth[length=2mm]}},
+  node distance=6mm and 9mm]
+\node[box] (raw) {Raw NASA logs\\{\footnotesize Jul95, Aug95, unchanged}};
+\node[box,below=of raw] (ctl) {Controller (\code{etl})\\{\footnotesize pipeline + batch size, run ID,}\\{\footnotesize batches, runtime clock}};
+\node[eng,right=14mm of ctl,yshift=16mm] (m) {MongoDB};
+\node[eng,below=2mm of m] (mr) {MapReduce};
+\node[eng,below=2mm of mr] (p) {Pig};
+\node[eng,below=2mm of p] (h) {Hive};
+\node[box,right=14mm of mr,yshift=-5mm] (ld) {Loader\\{\footnotesize one transaction}};
+\node[box,right=of ld] (pg) {PostgreSQL\\{\footnotesize results + metadata}};
+\node[box,below=of pg] (rep) {\code{report}, \code{compare},\\\code{verify}};
+\draw[arr] (raw) -- (ctl);
+\foreach \e in {m,mr,p,h} { \draw[arr] (ctl.east) -- (\e.west); \draw[arr] (\e.east) -- (ld.west); }
+\draw[arr] (ld) -- (pg);
+\draw[arr] (pg) -- (rep);
+\end{tikzpicture}
+\caption{Overall design. The chosen engine does all parsing and querying; everything else is shared.}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\caption{The pipeline interface every engine implements (\code{etl/pipeline.py})}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Method & What it must do \\
+\midrule
+\code{setup(run\_id)} & Create empty working storage for the run \\
+\code{process\_batch(run\_id, k, path)} & Load batch file $k$ into the engine, parse it there, return the record, parsed and malformed counts \\
+\code{run\_queries(run\_id, k)} & Run Q1--Q3 over batch $k$ only, or over every parsed record when $k$ is omitted \\
+\code{cleanup(run\_id)} & Remove working storage; never touch PostgreSQL \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Two rules keep the comparison fair. First, all parsing, malformed detection and aggregation run inside the chosen engine: a MongoDB aggregation, a Hadoop job, Pig Latin or HiveQL. Python only starts that work and reads results back, and parsing is never written in Python files, so each engine can split and parallelise it. Second, every pipeline follows one written specification, which all four members agreed before building. It fixes the input handling, regular expressions, field rules, batching, query definitions, tie-breaks and output shapes.
+
+%=====================================================================
+\subsection{ETL Workflow and Runtime}
+
+\begin{enumerate}
+\item \textbf{Start.} The controller creates a run ID and a \code{runs} row, and calls \code{setup}.
+\item \textbf{Extract.} The runtime clock starts immediately before the first input file is opened. The controller cuts each file into batches of unchanged lines (Section~\ref{sec:batching}).
+\item \textbf{Transform.} For each batch, the engine parses the lines and counts malformed ones. The controller stops the run if the engine's record count differs from the lines it was sent.
+\item \textbf{Query.} After each batch, the engine runs Q1--Q3 over that batch alone. After the last batch, it runs them once more over all parsed records.
+\item \textbf{Load.} Every result row, batch row and the run's metadata are written to PostgreSQL in one transaction. The clock stops immediately after this commit.
+\item \textbf{Report.} \code{etl report} reads only PostgreSQL and is not timed. It shows the pipeline, query name, runtime, batch ID, batch size and average batch size.
+\end{enumerate}
+
+Before loading, the controller validates every result row against the specification: column count and types, \code{"YYYY-MM-DD"} dates, at most 20 rows for Q2, no duplicate groups, and an \code{error\_rate} exactly equal to the unrounded float \code{errors / total}. A violation stops the run with a message naming the batch, query, row and rule, so mistakes cannot reach the database silently.
+
+%=====================================================================
+\subsection{Parsing Rules}
+
+A line is \emph{parsed} if the whole line matches the line pattern below; otherwise it is \emph{malformed}. Malformed lines are counted per batch and stored, never silently dropped, and never enter a query.
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={Line pattern (groups: host, timestamp, day, month, year, hour, request, status, bytes)}]
+^(\S+) \S+ \S+ \[((0[1-9]|[12]\d|3[01])/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/(\d{4}):([01]\d|2[0-3]):[0-5]\d:[0-5]\d [+-]\d{4})\] "(.*)" (\d{3}) (\d+|-)$
+\end{lstlisting}
+\end{minipage}
+
+The request is trimmed of spaces and matched against \code{\^{}(\textbackslash S+)\textbackslash s+(.+?)(?:\textbackslash s+(HTTP/\textbackslash S+))?\$}, giving method, path and protocol. If it does not match (zero or one token), the whole request becomes the method and the path and protocol are empty.
+
+\begin{table}[h]
+\centering
+\caption{The nine extracted fields}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Field & Rule \\
+\midrule
+\code{host}, \code{timestamp} & Taken as written \\
+\code{log\_date}, \code{log\_hour} & \code{YYYY-MM-DD} and 0--23 from the timestamp, with no timezone conversion \\
+\code{http\_method}, \code{resource\_path}, \code{protocol\_version} & From the request pattern; a missing part is \code{""}, never NULL \\
+\code{status\_code} & Three-digit integer \\
+\code{bytes\_transferred} & 64-bit integer; \code{-} becomes 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Three rules make the engines agree exactly. Bytes are decoded as Latin-1, which maps every byte to one character and never fails. One trailing \code{\textbackslash r} is removed. Java engines put \code{(?d)} in front of both patterns: without it, Java's \code{.} does not match U+0085 (byte \code{0x85}), so a few real lines would parse differently from Python and MongoDB.
+
+\begin{table}[h]
+\centering
+\caption{Facts from the full data, checked with the reference pipeline}
+\begin{tabular}{lr}
+\toprule
+Fact & Value \\
+\midrule
+Lines in July / August & 1,891,715 / 1,569,898 \\
+Total records & 3,461,613 \\
+Malformed & 1 (July's cut-off last line \code{alyssa.p}) \\
+Lines with non-ASCII bytes & 18 \\
+Requests with no protocol & 6,172 \\
+Lines with bytes \code{-} & 33,904 \\
+One-token requests (binary garbage, status 400) & 11 \\
+Status codes & 200, 302, 304, 400, 403, 404, 500, 501 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\subsection{Batching Strategy}\label{sec:batching}
+
+The batch size $N$ is the number of input records in one batch and is chosen per run; every pipeline uses the same $N$ in a comparison. The controller splits only on \code{\textbackslash n} and copies the bytes exactly: no decoding, trimming, cleaning or filtering. Each file is batched on its own, so a batch never joins July and August; joining them would hide July's cut-off last line. Batch IDs start at 1 and continue across files, and the last batch of each file may be shorter and still counts. For every batch the controller records the source file, first and last line number and a SHA-256 hash of the batch bytes, and \code{etl verify} re-reads the raw files to prove that every batch was an unchanged slice.
+
+\begin{table}[h]
+\centering
+\caption{Batches of the full data at $N = 500{,}000$}
+\begin{tabular}{rlrrr}
+\toprule
+Batch & File & Lines & Records & Malformed \\
+\midrule
+1 & Jul95 & 1--500,000 & 500,000 & 0 \\
+2 & Jul95 & 500,001--1,000,000 & 500,000 & 0 \\
+3 & Jul95 & 1,000,001--1,500,000 & 500,000 & 0 \\
+4 & Jul95 & 1,500,001--1,891,715 & 391,715 & 1 \\
+5 & Aug95 & 1--500,000 & 500,000 & 0 \\
+6 & Aug95 & 500,001--1,000,000 & 500,000 & 0 \\
+7 & Aug95 & 1,000,001--1,500,000 & 500,000 & 0 \\
+8 & Aug95 & 1,500,001--1,569,898 & 69,898 & 0 \\
+\midrule
+\multicolumn{3}{l}{Total} & 3,461,613 & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The average batch size is total records divided by non-empty batches: $3{,}461{,}613 / 8 = 432{,}701.625$.
+
+Every query is stored in two scopes. Per-batch rows (\code{batch\_id} $= 1 \ldots n$) are computed over that batch alone. Whole-run rows (\code{batch\_id} $= 0$) are computed once over all parsed records and are the final answer the report shows. The whole-run answer is never the sum of per-batch answers, because distinct host counts and a top~20 cannot be added: a host seen in two batches would be counted twice.
+
+%=====================================================================
+\subsection{Reporting Schema}
+
+The results live in five PostgreSQL tables, all linked by \code{run\_id} (\code{sql/schema.sql}).
+
+\begin{table}[h]
+\centering
+\caption{Reporting tables}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Table & Columns \\
+\midrule
+\code{runs} & \code{run\_id} (PK), pipeline, batch\_size, input\_files, status, started\_at, finished\_at, runtime\_seconds, total / parsed / malformed records, batch\_count, avg\_batch\_size, error\_message \\
+\code{batches} & (\code{run\_id}, \code{batch\_id}) PK, record / parsed / malformed counts, source\_file, first\_line, last\_line, sha256 \\
+\code{q1\_daily\_traffic} & log\_date, status\_code, request\_count, total\_bytes \\
+\code{q2\_top\_resources} & resource\_path, request\_count, total\_bytes, distinct\_host\_count \\
+\code{q3\_hourly\_errors} & log\_date, log\_hour, error\_request\_count, total\_request\_count, error\_rate, distinct\_error\_hosts \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Each result table also carries \code{run\_id}, \code{pipeline}, \code{batch\_id} and \code{executed\_at}, as the project requires, and its primary key includes \code{batch\_id}. Design choices:
+
+\begin{itemize}
+\item \textbf{One table per query}, so each table holds exactly that query's output columns.
+\item \textbf{\code{batch\_id} = 0 for the whole run}, not NULL, because it is part of the primary key.
+\item \textbf{\code{BIGINT}} for counts and byte totals, since daily byte totals exceed the 32-bit limit.
+\item \textbf{\code{error\_rate} stored unrounded} as a 64-bit float. Engines round halfway values differently, but dividing the same two integers gives the identical float everywhere, so runs compare exactly. The report shows four decimals.
+\item \textbf{\code{resource\_path} uses \code{COLLATE "C"}}, sorting by character code, the same order as the Q2 tie-break.
+\item \textbf{Provenance in \code{batches}}: the line range and SHA-256 make every run auditable.
+\end{itemize}
+
+%=====================================================================
+\subsection{Equivalence Checking}
+
+\begin{itemize}
+\item \textbf{Reference pipeline} (\code{tests/reference\_pipeline.py}). A plain-Python implementation of the specification, used only in tests and never selectable as a pipeline. The script \code{tests/run\_reference.py} runs it through the real controller, so its results are stored like any other run.
+\item \textbf{Golden sample.} \code{tests/golden/sample.log} holds 346 real lines copied unchanged from the official files. It covers every case found in the real data: the cut-off line, binary requests, non-ASCII bytes, odd and missing protocols, spaces in paths, \code{-} bytes and every status code. Cases that never occur in the real data (empty request, empty line, bad timestamp) are tested with synthetic lines.
+\item \textbf{\code{etl compare}} checks two runs exactly: record totals, every batch's line range and hash, and every Q1--Q3 row in both scopes, including \code{error\_rate}.
+\item \textbf{\code{etl verify}} re-reads the raw files and checks every batch hash.
+\item \textbf{Tests.} 33 project tests cover batching, parsing examples, the full flow against PostgreSQL, the menu and the error cases.
+\end{itemize}
+
+\subsection{Reproducibility}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Task & Command \\
+\midrule
+Setup & \code{python3 -m venv .venv; .venv/bin/pip install -e ".[dev]"} \\
+Databases & \code{scripts/dev\_postgres.sh start; .venv/bin/etl init-db} \\
+Pig & \code{scripts/dev\_pig.sh install} \\
+Data & \code{scripts/download\_data.sh} \\
+Run (menu) & \code{.venv/bin/etl} \\
+Run (direct) & \code{.venv/bin/etl run -{}-pipeline pig -{}-batch-size 500000} \\
+Reference & \code{.venv/bin/python tests/run\_reference.py -{}-batch-size 500000} \\
+Check & \code{.venv/bin/etl compare -{}-runs A B}; \code{.venv/bin/etl verify -{}-run A} \\
+Tests & \code{.venv/bin/pytest}; \code{.venv/bin/pytest pipelines/pig} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Source Files}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+File & What it is \\
+\midrule
+\code{etl/} & Controller, menu, batching, pipeline interface, loader, report, compare, verify \\
+\code{sql/schema.sql} & The five reporting tables \\
+\code{scripts/} & Setup scripts for PostgreSQL, MongoDB, Pig, Hadoop settings and the data \\
+\code{tests/} & Project tests, the reference pipeline and the golden sample \\
+\code{pipelines/pig/} & \code{parse.pig}, \code{queries.pig}, \code{Latin1TextLoader.java}, \code{pipeline.py}, README and test \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Pig Pipeline}
+
+\subsection{Design}
+
+The Pig pipeline (\code{pipelines/pig/}) runs Pig 0.18.0 in local mode. \code{process\_batch} runs \code{parse.pig} on one batch, and \code{run\_queries} runs \code{queries.pig} over one batch's parsed records or over all of them. The Python class only starts Pig and reads the results back.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\small,minimum height=8mm,inner sep=4pt},
+  arr/.style={-{Stealth[length=2mm]}},
+  node distance=5mm and 6mm]
+\node[box] (b) {Batch file $k$};
+\node[box,right=of b] (l) {\code{Latin1TextLoader}\\{\footnotesize one line per record}};
+\node[box,right=of l] (r) {\code{REGEX\_EXTRACT\_ALL}\\{\footnotesize line pattern}};
+\node[box,right=of r] (s) {\code{SPLIT}\\{\footnotesize parsed / malformed}};
+\node[box,below=8mm of s] (p) {parsed/batch\_$k$\\{\footnotesize \code{BinStorage}}};
+\node[box,left=of p] (c) {counts\\{\footnotesize \code{COUNT\_STAR}}};
+\node[box,left=of c] (q) {\code{queries.pig}\\{\footnotesize Q1--Q3, \code{JsonStorage}}};
+\node[box,left=of q] (ld) {Loader};
+\draw[arr] (b) -- (l); \draw[arr] (l) -- (r); \draw[arr] (r) -- (s);
+\draw[arr] (s) -- (p); \draw[arr] (s.south west) -- (c.north east);
+\draw[arr] (p.south) -- ++(0,-4mm) -| (q.south);
+\draw[arr] (q) -- (ld);
+\end{tikzpicture}
+\caption{Pig pipeline: parse each batch, keep its parsed records, then query one batch or all of them.}
+\end{figure}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={Core of \code{parse.pig} (regexes shortened here; Pig doubles every backslash)}]
+raw     = LOAD '$input' USING nasa.etl.Latin1TextLoader() AS (line:chararray);
+lines   = FOREACH raw GENERATE REPLACE(line, '(?d)\\r$', '') AS line;
+matched = FOREACH lines GENERATE REGEX_EXTRACT_ALL(line, '(?d)^(\\S+) \\S+ ...$') AS m;
+SPLIT matched INTO good IF m IS NOT NULL, malformed OTHERWISE;
+fields  = FOREACH good GENERATE FLATTEN(m) AS (host, ts, day, mon, year, hour, request, status, nbytes);
+-- trim spaces, split the request with the second pattern, derive log_date, log_hour,
+-- status_code and bytes_transferred ('-' -> 0L)
+STORE parsed INTO '$parsed' USING BinStorage();
+counts  = FOREACH (GROUP matched ALL) { ok = FILTER matched BY m IS NOT NULL;
+          GENERATE COUNT_STAR(matched) AS records, COUNT_STAR(ok) AS parsed,
+                   COUNT_STAR(matched) - COUNT_STAR(ok) AS malformed; };
+STORE counts INTO '$counts' USING JsonStorage();
+\end{lstlisting}
+\end{minipage}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={Q2 and Q3 in \code{queries.pig}}]
+by_path  = GROUP recs BY resource_path;
+per_path = FOREACH by_path { hosts = DISTINCT recs.host;
+           GENERATE group AS resource_path, COUNT_STAR(recs) AS request_count,
+                    SUM(recs.bytes_transferred) AS total_bytes, COUNT(hosts) AS distinct_host_count; };
+q2       = LIMIT (ORDER per_path BY request_count DESC, resource_path ASC) 20;
+
+by_hour  = GROUP flagged BY (log_date, log_hour);
+q3       = FOREACH by_hour { errors = FILTER flagged BY is_error == 1;
+           error_hosts = DISTINCT errors.host;
+           GENERATE FLATTEN(group), SUM(flagged.is_error), COUNT_STAR(flagged),
+                    (double) SUM(flagged.is_error) / (double) COUNT_STAR(flagged),
+                    COUNT(error_hosts); };
+\end{lstlisting}
+\end{minipage}
+
+The whole-run scope loads every \code{parsed/batch\_*} folder, so it is recomputed from all parsed records rather than summed from batch results.
+
+\subsection{Implementation Decisions}
+
+\begin{itemize}
+\item \textbf{Latin-1 loader.} Pig's \code{TextLoader} decodes text as UTF-8, which would change the 18 lines with non-ASCII bytes. \code{Latin1TextLoader} is a 60-line Java load function that only decodes bytes as Latin-1 and splits on \code{\textbackslash n}; it does no parsing. \code{pipeline.py} compiles it once into \code{work/pig\_udf/latin1-loader.jar}.
+\item \textbf{\code{(?d)} on every regex}, so Java's \code{.} and \code{\$} behave as in Python and MongoDB.
+\item \textbf{\code{BinStorage} for parsed records.} Some real requests contain tabs and control bytes such as \code{\textbackslash x01}, which would break any text delimiter. Pig's binary format keeps every string exactly.
+\item \textbf{\code{JsonStorage} for results.} JSON escapes any character in a path, and the error rate round-trips as the identical float.
+\item \textbf{Nested \code{DISTINCT} and \code{FILTER}} compute distinct hosts and error hosts inside each group, the Pig idiom for per-group distinct counts.
+\item \textbf{Q2 tie-break} by \code{ORDER BY request\_count DESC, resource\_path ASC}; Pig compares strings by character code.
+\item \textbf{Works with or without a local Hadoop.} With \code{HADOOP\_HOME} set, Pig uses that Hadoop; without it, Pig uses its bundled Hadoop 3.3.6.
+\end{itemize}
+
+\subsection{Results}
+
+\begin{table}[h]
+\centering
+\caption{Pig pipeline runs, compared with the reference using \code{etl compare}}
+\begin{tabular}{lrrrrl}
+\toprule
+Run & Records & Batches & Malformed & Runtime (s) & Result \\
+\midrule
+Edge-case test, $N$ = 12 and 1000 & 38 & 5 / 3 & 12 & -- & identical \\
+Golden sample, $N = 50$ & 346 & 7 & 1 & 82.8 & identical \\
+Full data, $N = 500{,}000$ & 3,461,613 & 8 & 1 & 262.1 & identical \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On the full data, the Pig run is identical to the reference run and also to the MongoDB and MapReduce runs on every check: totals, all eight batch hashes, and 295 + 321 Q1 rows, 20 + 160 Q2 rows and 1,369 + 1,375 Q3 rows (whole run + per batch). \code{etl verify} confirms every batch is an unchanged slice. The whole-run Q2 top path is \code{/images/NASA-logosmall.gif} with 208,723 requests, 131,725,740 bytes and 81,510 distinct hosts. The edge-case test mixes the July and August samples with 27 tricky lines (non-ASCII bytes, tabs, U+0085, carriage returns, empty lines, a \code{\textbackslash x01} request) and matches the reference at both batch sizes. It also passes on a setup with no local Hadoop at all.
+
+The full run took 262.1 s, against 23.6 s for the plain-Python reference. A full run starts 17 Pig scripts (8 parse and 9 query), and each one starts a Java process and its own local MapReduce jobs; Pig alone needs about 6 s to start (\code{pig -version} took 5.8 s). This fixed cost per step, rather than the data volume, is the main reason Pig is slower here.
+
+\subsection{Difficulties Encountered}
+
+\begin{itemize}
+\item \textbf{Text decoding and Java regexes.} The first design used Pig's built-in loader, which reads UTF-8. Testing with non-ASCII lines showed this changes real paths, which led to the Latin-1 loader and, separately, to the \code{(?d)} flag for lines containing U+0085. Both rules were added to the specification for the Hive and Java MapReduce pipelines.
+\item \textbf{Delimiters in the data.} Tab- or \code{\textbackslash x01}-separated text files would have split some binary requests into the wrong number of fields, so parsed records use \code{BinStorage} and results use JSON.
+\item \textbf{Missing libraries in Pig 0.18.0.} Pig ships four Apache Commons jars but leaves them off its classpath: Collections 3, needed by the reduce phase and no longer in Hadoop 3.4, plus Lang 3, Compress and Text, needed when no local Hadoop is found. The query jobs first failed with ``hadoop does not return any error message''; the real cause appeared only in the task log. \code{pipeline.py} now adds Pig's own copies to \code{PIG\_CLASSPATH}. Testing on a setup without Hadoop found the last three.
+\item \textbf{Checksum.} Apache publishes only an MD5 checksum for Pig 0.18.0, not SHA-512, so the install script checks whichever is available.
+\end{itemize}
+
+\subsection{Limitations}
+
+\begin{itemize}
+\item Everything ran in local mode on one laptop, so there is no network shuffle and map tasks run one after another. Pig's per-step start-up cost dominates at this data size and would matter less on a cluster with larger data.
+\item Each runtime is a single run, not a median of repeats, so small differences between runs are not meaningful.
+\item Per-batch queries re-read that batch's parsed records, and the whole-run queries read everything again; this is required by the two-scope design but adds work.
+\item Apache publishes only an MD5 checksum for Pig 0.18.0, which is weaker than SHA-512.
+\end{itemize}
+
+\subsection{Summary}
+
+The Pig pipeline does all parsing and querying in Pig Latin and gives results identical to the reference, MongoDB and MapReduce on the full 3,461,613-record dataset. Its runtime is dominated by Pig's start-up cost per step rather than by the data.
+
+\end{document}

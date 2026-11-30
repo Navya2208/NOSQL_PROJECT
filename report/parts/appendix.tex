@@ -1,0 +1,40 @@
+%=====================================================================
+\appendix
+\section{Evidence Index}
+
+Every claim of equivalence in this report can be checked from the repository or reproduced with the commands in Section~\ref{sec:shared}.
+
+\begin{table}[!htbp]
+\centering
+\caption{Key runs}
+\begin{tabularx}{\textwidth}{llL}
+\toprule
+Run ID & Pipeline & What it shows \\
+\midrule
+\code{20261118-192150-mongodb} & MongoDB & Phase~1 full-data run, identical to \code{20261118-191854-reference} \\
+\code{20261126-204934-reference} & Reference & Benchmark session 1 (MongoDB and Pig, $N = 500{,}000$) \\
+\code{20261127-014348-reference} & Reference & Benchmark session 2 (MongoDB and MapReduce, $N = 500{,}000$) \\
+\code{20261127-183150-reference} & Reference & Benchmark session 3 (MongoDB and Hive, $N = 500{,}000$) \\
+\code{20261127-201857-reference} & Reference & Benchmark session 4 (two further Hive runs, $N = 500{,}000$) \\
+\code{20261127-232942-reference} & Reference & Benchmark session 5 (all four, $N = 100{,}000$) \\
+\code{20261126-152137-hive} & Hive & Full data on Saravanan's machine, identical to \code{20261126-144501-reference} \\
+\code{20261125-032736-mapreduce} & MapReduce & Full data on Jatin's machine (before the edge-case fixes) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Evidence files in the repository}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Path & Contents \\
+\midrule
+\code{evidence/benchmark/} & CSV (one row per run: runtime, counts, compare and verify results) and Markdown summary for each benchmark session \\
+\code{evidence/hive/} & Hive validation notes and the two comparison screenshots \\
+\code{benchmark/SETUP\_MAC.md} & Exact setup of the benchmark machine, including HDFS and HiveServer2 \\
+\code{pipelines/*/README.md} & Per-pipeline design notes and commands \\
+\code{SPEC.md} & The agreed specification every pipeline follows \\
+\bottomrule
+\end{tabularx}
+\end{table}

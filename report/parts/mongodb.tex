@@ -1,0 +1,156 @@
+%=====================================================================
+\section{MongoDB Pipeline}\label{sec:mongodb}
+
+Owner: Navya Sharma. Built in Phase~1 as the first real pipeline and the prototype shown at the Phase~1 review.
+
+\subsection{Design}
+
+The MongoDB pipeline (\code{pipelines/mongodb/pipeline.py}) keeps two collections per run in database \code{nasa\_etl}. Python does only two things: it frames the batch file into lines and inserts each line unchanged, and it starts aggregations and reads their results back. Every rule of the specification runs inside MongoDB aggregation pipelines: removing the trailing \code{\textbackslash r}, regex matching, malformed detection, field derivation, counting, grouping, distinct hosts, the error rate, sorting and the top-20 limit.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\footnotesize,minimum height=8mm,inner sep=3pt},
+  mdb/.style={box,fill=teal!10},
+  arr/.style={-{Stealth[length=2mm]}},
+  node distance=5mm and 4mm]
+\node[box] (b) {Batch file $k$};
+\node[box,right=of b] (py) {Python loader\\{\footnotesize split on LF, insert as-is}};
+\node[mdb,right=of py] (raw) {\code{raw\_lines}\\{\footnotesize batch\_id, line\_no, line}};
+\node[mdb,below=8mm of raw] (parse) {Parse aggregation\\{\scriptsize \code{\$regexFind}, malformed flag, \code{\$merge}}};
+\node[mdb,left=of parse] (parsed) {\code{parsed\_logs}\\{\footnotesize 9 fields + malformed}};
+\node[mdb,left=of parsed] (q) {Q1, Q2, Q3\\{\footnotesize \code{\$group}, \code{\$sort}, \code{\$limit}}};
+\node[box,below=8mm of q] (ld) {Loader\\{\footnotesize PostgreSQL}};
+\draw[arr] (b) -- (py); \draw[arr] (py) -- (raw); \draw[arr] (raw) -- (parse);
+\draw[arr] (parse) -- (parsed); \draw[arr] (parsed) -- (q); \draw[arr] (q) -- (ld);
+\end{tikzpicture}
+\caption{MongoDB pipeline. Shaded steps run inside MongoDB; the others are the shared tool and the Python loader.}
+\end{figure}
+
+\begin{table}[!htbp]
+\centering
+\caption{How the four interface methods map to MongoDB}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Method & What runs where \\
+\midrule
+\code{setup} & Drops and recreates \code{raw\_lines\_<run>} and \code{parsed\_logs\_<run>}, with indexes on \code{batch\_id} and \code{(batch\_id, malformed)} \\
+\code{process\_batch} & Inserts the batch's lines in chunks of 20,000 documents \code{\{batch\_id, line\_no, line\}}; runs the parse aggregation; counts records, parsed and malformed lines with a \code{\$group}; checks that the counts agree \\
+\code{run\_queries} & Runs Q1, Q2 and Q3 as aggregations. Per batch: \code{\$match} on \code{batch\_id}. Whole run: every parsed record \\
+\code{cleanup} & Drops both collections (\code{ETL\_MONGO\_KEEP=1} keeps them for inspection) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Parsing Inside MongoDB}
+
+The parse aggregation reads one batch from \code{raw\_lines}, applies the specification's line regex with \code{\$regexFind}, flags a line whose match is \code{null} as malformed, splits the trimmed request with the second regex, derives the nine fields and writes every line to \code{parsed\_logs} with \code{\$merge}.
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={Core of the parse aggregation (\code{parse\_pipeline}, abridged)}]
+{"$match":   {"batch_id": k}},
+{"$project": {"m": {"$regexFind": {"input": <line without one trailing \r>,
+                                     "regex": LINE_REGEX}}}},
+{"$project": {"malformed": {"$eq": [{"$ifNull": ["$m", null]}, null]},
+              "f": {host, timestamp, day, month, year, hour,
+                    "request": {"$trim": {"input": <capture 7>, "chars": " "}},
+                    status, bytes}}},
+{"$set":     {"r": {"$regexFind": {"input": "$f.request", "regex": REQUEST_REGEX}}}},
+{"$project": {log_date: year-MM-day, log_hour: {"$toInt": hour},
+              http_method / resource_path / protocol_version from r ("" if absent),
+              status_code: {"$toInt": status},
+              bytes_transferred: "-" -> {"$toLong": 0} else {"$toLong": bytes}}},
+{"$merge":   {"into": "parsed_logs_<run>", "whenMatched": "fail"}}
+\end{lstlisting}
+\end{minipage}
+
+\subsection{Queries}
+
+\begin{table}[!htbp]
+\centering
+\caption{Q1--Q3 as MongoDB aggregation stages}
+\begin{tabularx}{\textwidth}{lL}
+\toprule
+Query & Stages \\
+\midrule
+Q1 & \code{\$match} $\to$ \code{\$group} by (date, status): count, \code{\$sum} bytes $\to$ \code{\$sort} \\
+Q2 & \code{\$match} $\to$ \code{\$group} by (path, host) $\to$ \code{\$group} by path: requests, bytes, distinct hosts (one row per host) $\to$ \code{\$sort} requests descending, path ascending $\to$ \code{\$limit 20} \\
+Q3 & \code{\$match} $\to$ \code{\$group} by (date, hour, host): total, errors (400--599) $\to$ \code{\$group} by (date, hour): totals, hosts with at least one error $\to$ \code{\$divide} as doubles $\to$ \code{\$sort} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={Q2: distinct hosts with a two-level \code{\$group}}]
+{"$match": {"malformed": false}},                 # plus batch_id for one batch
+{"$group": {"_id": {"path": "$resource_path", "host": "$host"},
+            "n": {"$sum": 1}, "bytes": {"$sum": "$bytes_transferred"}}},
+{"$group": {"_id": "$_id.path", "request_count": {"$sum": "$n"},
+            "total_bytes": {"$sum": "$bytes"}, "distinct_host_count": {"$sum": 1}}},
+{"$sort":  {"request_count": -1, "_id": 1}},
+{"$limit": 20}
+\end{lstlisting}
+\end{minipage}
+
+\subsection{Implementation Decisions}
+
+\begin{itemize}
+\item \textbf{Raw lines stored unchanged, then parsed in MongoDB.} This keeps loading (extract) and parsing (transform) separate, and keeps all parsing in the engine. A whole batch cannot be one document: a 500,000-line batch is about 50~MB, above BSON's 16~MB limit. \code{mongoimport} only reads JSON or CSV, and converting to those is forbidden.
+\item \textbf{Latin-1 decoding.} MongoDB strings must be valid UTF-8, but 18 lines hold bytes that are not. Latin-1 turns every byte into one character, so loading never fails and nothing is lost.
+\item \textbf{Malformed lines kept, flagged.} They stay in \code{parsed\_logs} with \code{malformed: true}, so one \code{\$group} counts both outcomes. Every query starts with \code{\$match \{malformed: false\}}.
+\item \textbf{\code{\$merge}, not \code{\$out}.} \code{\$out} would replace the collection and lose earlier batches. \code{\$merge} adds each batch, and \code{whenMatched: "fail"} stops a run that loads a line twice.
+\item \textbf{One collection pair per run.} Nothing from an earlier run can change counts, and \code{cleanup} simply drops them.
+\item \textbf{Two-level \code{\$group} for distinct counts.} The obvious \code{\$addToSet} would build one array per path; the top path has 81,510 hosts. Grouping by (key, host) first and then counting rows gives exact distinct counts without large arrays, and spills to disk when needed (\code{allowDiskUse}).
+\item \textbf{No collation.} MongoDB compares strings by UTF-8 bytes, which is character-code order, the same as the other engines and PostgreSQL's \code{COLLATE "C"}.
+\item \textbf{Exact numbers.} Byte totals use \code{\$toLong}; one daily total (3 July, status 200) is 2,085,066,566 bytes, close to the 32-bit limit. \code{error\_rate} is a \code{\$divide} of two doubles, left unrounded.
+\end{itemize}
+
+\subsection{Results}
+
+\begin{table}[!htbp]
+\centering
+\caption{MongoDB runs compared with the reference using \code{etl compare}; $N = 500{,}000$ for full-data runs}
+\begin{tabular}{lrrrrl}
+\toprule
+Run & Records & Batches & Malformed & Runtime (s) & Result \\
+\midrule
+Edge-case test, $N$ = 1, 3, 1000 & 37 & -- & 12 & -- & identical \\
+Golden sample, $N = 50$ & 346 & 7 & 1 & -- & identical \\
+Phase~1 full data (18 Nov) & 3,461,613 & 8 & 1 & 81.2 & identical \\
+Benchmark, median of 7 & 3,461,613 & 8 & 1 & 82.1 & identical \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The edge-case test (\code{pipelines/mongodb/test\_mongodb\_pipeline.py}) runs the pipeline and the reference side by side on the specification's examples plus 26 tricky lines: non-ASCII bytes, non-breaking spaces, U+0085, tabs, stray quotes, two \code{\textbackslash r}, empty lines, bad days and hours. They match at batch sizes 1, 3 and 1,000. During development, a 900,868-line synthetic file with these lines mixed in also matched exactly.
+
+The Phase~1 full-data run (\code{20261118-192150-mongodb}) was identical to reference run \code{20261118-191854-reference}, and \code{etl verify} confirmed every batch:
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={\code{etl compare} output, Phase~1 MongoDB run against the reference (18 November)}]
+  check                  20261118-191854-reference  20261118-192150-mongodb  result
+  total records                          3,461,613                3,461,613  identical
+  parsed records                         3,461,612                3,461,612  identical
+  malformed records                              1                        1  identical
+  batch count                                    8                        8  identical
+  batch slices + hashes                          8                        8  identical
+  Q1 whole run rows                            295                      295  identical
+  Q1 per batch rows                            321                      321  identical
+  Q2 whole run rows                             20                       20  identical
+  Q2 per batch rows                            160                      160  identical
+  Q3 whole run rows                          1,369                    1,369  identical
+  Q3 per batch rows                          1,375                    1,375  identical
+Result: IDENTICAL
+\end{lstlisting}
+\end{minipage}
+
+\shot{mongodb_report_full.png}{\code{etl report} for a full-data MongoDB run: run metadata, batches and Q1--Q3.}
+
+\subsection{Difficulties and Limitations}
+
+\begin{itemize}
+\item \textbf{Regex engines.} MongoDB uses PCRE, the reference uses Python. The edge-case lines were chosen to expose any difference in \code{\textbackslash d}, \code{\textbackslash s}, \code{.} and \code{\$}; none appeared.
+\item \textbf{Line framing.} Python must split the batch into documents. To keep this from being preprocessing, it splits on \code{\textbackslash n} only and changes nothing else; the controller checks the record count and \code{etl verify} checks the bytes.
+\item \textbf{Storage.} Raw and parsed collections roughly double the stored data during a run; both are dropped at cleanup.
+\item \textbf{One node.} All runs used a single \code{mongod}. Scaling the regex work beyond one machine would need sharding.
+\end{itemize}
